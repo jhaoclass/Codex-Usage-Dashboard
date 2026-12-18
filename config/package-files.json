@@ -77,5 +77,7 @@
   "assets/usage-context.js",
   "scripts/session-context.mjs",
   "tests/session-context.mjs",
-  "tests/usage-tabs.mjs"
+  "tests/usage-tabs.mjs",
+  "docs/images/conversation-tabs.png",
+  "docs/images/session-context.png"
 ]
