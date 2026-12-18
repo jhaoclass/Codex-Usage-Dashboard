@@ -1,0 +1,297 @@
+(() => {
+  const registry = window.__CODEX_USAGE_MONITOR_MODULES__ ||= {};
+  const COMPOSER_SELECTORS = Object.freeze([
+    ".composer-surface-chrome",
+    '[data-testid="composer"]',
+    '[class*="ComposerLayoutRoot"]',
+  ]);
+  const EDITABLE_SELECTOR = 'textarea, [contenteditable="true"]';
+  const CONTROL_SELECTOR = 'button, [role="button"]';
+  const APPROVAL_PATTERN = /(?:替我审批|请求批准|完全访问(?:权限)?|自定义(?:\s*\(config\.toml\))?|approve|approval|full access|custom\s*\(config\.toml\))/i;
+
+  const box = (node) => {
+    if (!node) return null;
+    const rect = node.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, right: rect.right, bottom: rect.bottom };
+  };
+  const isVisible = (node) => {
+    const rect = node?.getBoundingClientRect();
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  };
+  const controlText = (node) => `${node?.getAttribute?.("aria-label") || ""} ${node?.getAttribute?.("title") || ""} ${node?.textContent || ""}`.trim();
+  const isApprovalControl = (node) => APPROVAL_PATTERN.test(controlText(node));
+  const composerSelector = COMPOSER_SELECTORS.join(", ");
+  let reservedComposer = null;
+  const clearPlacement = () => {
+    if (!reservedComposer) return;
+    const { node, value, priority } = reservedComposer;
+    if (value) node.style.setProperty("padding-bottom", value, priority);
+    else node.style.removeProperty("padding-bottom");
+    reservedComposer = null;
+  };
+
+  // ChatGPT Chat and Work share ComposerLayoutRoot and the top-level mode.
+  // Use field metadata, never message contents or the global ChatGPT selector.
+  const isChatGptComposer = (node) => {
+    const fields = node.matches(EDITABLE_SELECTOR) ? [node] : [...node.querySelectorAll(EDITABLE_SELECTOR)];
+    const labels = fields.flatMap((field) => ["aria-label", "placeholder", "data-placeholder"]
+      .map((attribute) => field.getAttribute(attribute) || ""));
+    if (labels.some((label) => /\bChatGPT\s+(?:Work\b|工作)|\bWork\s+with\s+ChatGPT\b/i.test(label))) return false;
+    if (labels.some((label) => /\bChatGPT\b/i.test(label))) return true;
+    for (let current = node; current; current = current.parentElement) {
+      if (["data-above-composer-conversation-id", "data-conversation-id", "data-thread-id"]
+        .some((attribute) => /^chatgpt\s*:/i.test(current.getAttribute(attribute) || ""))) return true;
+    }
+    return false;
+  };
+
+  const isDotComposer = (node) => {
+    for (let current = node; current; current = current.parentElement) {
+      if (current.getAttribute("data-tab-id")?.startsWith("orbit-activity:")
+        || current.style.getPropertyValue("--orbit-message-link-color")
+        || current.style.getPropertyValue("--orbit-messages-content-x")) return true;
+    }
+    return false;
+  };
+
+  const findPlacement = (hostId, preferredComposer = null) => {
+    const isEligible = (node) => !isChatGptComposer(node) && !isDotComposer(node);
+    const visibleEditable = (node) => isVisible(node) && !node.closest(`#${hostId}`);
+    const nearestComposer = (editable, composers) => {
+      const composer = editable.closest(composerSelector);
+      if (!composers.includes(composer) || editable.closest('[hidden], [inert], [aria-hidden="true"]')) return null;
+      // Document tabs use the same ComposerLayoutRoot for a floating input.
+      // Only accept an input belonging to the active chat on the tabbed desktop.
+      const page = editable.closest("[data-app-shell-active-page]");
+      if (editable.closest("[data-right-panel-composer-overlay-content]")) return null;
+      if (page) {
+        if (page.getAttribute("data-app-shell-active-page") !== "true") return null;
+        const threadInput = editable.closest('[data-composer-placement="thread"], [data-thread-find-composer]');
+        const workLabel = ["aria-label", "placeholder", "data-placeholder"].some(attribute =>
+          /\bCodex\b|\bWork with ChatGPT\b|\bChatGPT\s+(?:Work\b|工作)/i.test(editable.getAttribute(attribute) || ""));
+        if (!threadInput && !workLabel) return null;
+      }
+      if (editable.checkVisibility && !editable.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return null;
+      // A document tab can cover a still-mounted chat. Check the editable itself
+      // and ignore our own portal so opening its popover does not hide it.
+      if (document.elementsFromPoint) {
+        const rect = box(editable);
+        const y = rect.y + rect.height / 2;
+        const exposed = [0.5, 0.2, 0.8].some((fraction) => {
+          const top = document.elementsFromPoint(rect.x + rect.width * fraction, y).find(node => node.id !== hostId);
+          return top && editable.contains(top);
+        });
+        if (!exposed) return null;
+      }
+      return { composer, strategy: "explicit-editable" };
+    };
+    // Revalidate the previously selected composer first. Streaming replies can
+    // trigger frequent layout checks on pages with many unrelated editors.
+    if (preferredComposer?.isConnected && preferredComposer.matches(composerSelector)
+        && isVisible(preferredComposer) && isEligible(preferredComposer)) {
+      for (const editable of preferredComposer.querySelectorAll(EDITABLE_SELECTOR)) {
+        if (!visibleEditable(editable) || !isEligible(editable)) continue;
+        const match = nearestComposer(editable, [preferredComposer]);
+        if (match) return { ...match, editable, reason: null };
+      }
+    }
+    const composers = [...document.querySelectorAll(composerSelector)]
+      .filter((node) => isVisible(node) && isEligible(node));
+    const visibleEditables = [...document.querySelectorAll(EDITABLE_SELECTOR)].filter(visibleEditable);
+    const editables = visibleEditables.filter(isEligible);
+    const candidates = editables
+      .map((editable, order) => {
+        const match = nearestComposer(editable, composers);
+        return match ? { ...match, editable, order } : null;
+      })
+      .filter(Boolean)
+      .filter((candidate, index, all) => all.findIndex((item) => item.composer === candidate.composer) === index);
+    const candidateScore = (candidate) => {
+      const controls = [...candidate.composer.querySelectorAll(CONTROL_SELECTOR)]
+        .filter((node) => isVisible(node) && !node.closest(`#${hostId}`));
+      const composerBox = box(candidate.composer);
+      return {
+        approval: controls.some(isApprovalControl) ? 1 : 0,
+        explicit: candidate.composer.matches(composerSelector) ? 1 : 0,
+        x: composerBox?.x ?? Number.POSITIVE_INFINITY,
+        order: candidate.order,
+      };
+    };
+    const match = candidates.sort((left, right) => {
+      const leftScore = candidateScore(left);
+      const rightScore = candidateScore(right);
+      return rightScore.approval - leftScore.approval
+        || rightScore.explicit - leftScore.explicit
+        || leftScore.x - rightScore.x
+        || leftScore.order - rightScore.order;
+    })[0];
+    if (!match) {
+      return {
+        composer: null,
+        strategy: "none",
+        reason: visibleEditables.length && !editables.length
+          ? visibleEditables.some(isDotComposer) ? "dot-composer" : "chatgpt-composer"
+          : editables.length ? "composer-not-found-for-editable" : "visible-editable-not-found",
+        editableCount: editables.length,
+        composerCount: composers.length,
+      };
+    }
+    return { ...match, reason: null, editableCount: editables.length, composerCount: composers.length };
+  };
+
+  const configurePosition = (host, composer, hostId) => {
+    if (reservedComposer && reservedComposer.node !== composer) clearPlacement();
+    let composerBox = box(composer);
+    if (!composerBox) return { ok: false, reason: "composer-box-unavailable" };
+    const controls = [...composer.querySelectorAll(CONTROL_SELECTOR)]
+      .filter((node) => isVisible(node) && !node.closest(`#${hostId}`));
+    const approval = controls.find(isApprovalControl) || null;
+    const controlBoxes = controls.map((node) => ({ node, rect: box(node) })).filter((item) => item.rect);
+    const bottomCenter = controlBoxes.reduce((maximum, item) => Math.max(maximum, item.rect.y + item.rect.height / 2), -Infinity);
+    const bottomRow = controlBoxes
+      .filter((item) => Math.abs(item.rect.y + item.rect.height / 2 - bottomCenter) <= 14)
+      .sort((left, right) => left.rect.x - right.rect.x);
+    const widestGap = bottomRow.slice(1).reduce((widest, right, index) => {
+      const left = bottomRow[index];
+      const gap = right.rect.x - left.rect.right;
+      return !widest || gap > widest.width ? { left, right, width: gap } : widest;
+    }, null);
+    let anchor = approval || widestGap?.left.node || bottomRow[0]?.node || null;
+    let anchorBox = box(anchor);
+    let rowCenter = anchorBox ? anchorBox.y + anchorBox.height / 2 : composerBox.bottom - 22;
+    const controlsToRight = controls
+      .map((node) => ({ node, rect: box(node) }))
+      .filter(({ node, rect }) => rect && node !== anchor && rect.x >= (anchorBox?.right ?? composerBox.x)
+        && Math.abs(rect.y + rect.height / 2 - rowCenter) <= 14);
+    let placementX = (anchorBox?.right ?? composerBox.x + 12) + 8;
+    let rightBoundary = approval || !widestGap
+      ? controlsToRight.reduce((minimum, value) => Math.min(minimum, value.rect.x), composerBox.right)
+      : widestGap.right.rect.x;
+    let shiftedRight = false;
+    if (approval && rightBoundary - placementX - 8 < 104) {
+      // Goal/plan chips can occupy the gap immediately after permissions.
+      // Keep the same toolbar row and move beyond intervening controls instead
+      // of hiding while a usable gap still exists to the right.
+      const row = controlBoxes.filter(item => Math.abs(item.rect.y + item.rect.height / 2 - rowCenter) <= 14)
+        .sort((left, right) => left.rect.x - right.rect.x);
+      for (let index = 0; index < row.length; index += 1) {
+        const left = row[index];
+        if (left.rect.right < (anchorBox?.right ?? composerBox.x)) continue;
+        const boundary = row.slice(index + 1).reduce((minimum, item) => Math.min(minimum, item.rect.x), composerBox.right);
+        if (boundary - left.rect.right - 16 < 104) continue;
+        anchor = left.node;
+        anchorBox = left.rect;
+        placementX = left.rect.right + 8;
+        rightBoundary = boundary;
+        shiftedRight = true;
+        break;
+      }
+    }
+    let available = Math.max(0, Math.floor(rightBoundary - placementX - 8));
+    const hostHeight = box(host)?.height || 28;
+    // Question cards put an editable in the same row as the toolbar buttons.
+    // That apparent button gap is input space, not a safe monitor location.
+    const inlineInput = [...composer.querySelectorAll(EDITABLE_SELECTOR)].map(box)
+      .some((rect) => rect && rect.width > 0 && rect.height > 0
+        && rect.y < rowCenter + hostHeight / 2 && rect.bottom > rowCenter - hostHeight / 2
+        && rect.x < rightBoundary && rect.right > placementX);
+    if (inlineInput) {
+      if (!reservedComposer) {
+        reservedComposer = { node: composer,
+          value: composer.style.getPropertyValue("padding-bottom"),
+          priority: composer.style.getPropertyPriority("padding-bottom"),
+          base: Number.parseFloat(getComputedStyle(composer).paddingBottom) || 0 };
+      }
+      composer.style.setProperty("padding-bottom", `${reservedComposer.base + hostHeight + 8}px`, "important");
+      composerBox = box(composer);
+      placementX = composerBox.x + 12;
+      available = Math.max(0, Math.floor(composerBox.width - 24));
+      rowCenter = composerBox.bottom - reservedComposer.base - 4 - hostHeight / 2;
+    } else if (reservedComposer) {
+      clearPlacement();
+      return configurePosition(host, composer, hostId);
+    }
+    const reference = anchor || controls.find((node) => /(?:\b5\.\d|model|极高|high)/i.test(controlText(node))) || controls[0];
+    if (reference) {
+      const referenceStyle = getComputedStyle(reference);
+      host.style.setProperty("--usage-color", referenceStyle.color);
+      if (referenceStyle.fontSize) host.style.setProperty("--usage-font-size", referenceStyle.fontSize);
+      const surface = getComputedStyle(composer).backgroundColor;
+      host.style.setProperty("--usage-surface", surface && surface !== "rgba(0, 0, 0, 0)" ? surface : "rgba(255, 255, 255, .96)");
+    }
+    const placementY = Math.max(8, Math.min(window.innerHeight - hostHeight - 8, rowCenter - hostHeight / 2));
+    host.style.setProperty("--usage-left", `${Math.round(placementX)}px`);
+    host.style.setProperty("--usage-top", `${Math.round(placementY)}px`);
+    host.style.setProperty("--usage-max-width", `${available}px`);
+    const apiColumnsVisible = host.dataset.apiColumns !== "false";
+    const resetForecastVisible = host.dataset.resetForecast !== "false";
+    const baseColumnCount = (apiColumnsVisible ? 4 : 2) + (resetForecastVisible ? 1 : 0);
+    const columnCount = Math.max(baseColumnCount, Number.parseInt(host.dataset.columnCount, 10) || baseColumnCount);
+    const columnWidths = [240, 240];
+    if (resetForecastVisible) columnWidths.push(160);
+    if (apiColumnsVisible) columnWidths.push(230, 170);
+    while (columnWidths.length < columnCount) columnWidths.push(230);
+    const columnWidthTotal = columnWidths.reduce((total, width) => total + width, 0);
+    const historyOpen = host.dataset.historyOpen === "true";
+    const viewportWidth = Math.max(1, window.innerWidth - 24);
+    const barTop = Math.round(placementY);
+    const barBottom = barTop + hostHeight;
+    const panelGap = 8;
+    const above = barTop - panelGap - 12;
+    const below = window.innerHeight - 12 - barBottom - panelGap;
+    const availableHeight = Math.max(1, above, below);
+    const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
+    const minColumnWidth = 155;
+    const popover = host.shadowRoot?.querySelector(".usage-popover");
+    const applyWidth = (width) => {
+      const wrapped = columnWidthTotal + 24 > width;
+      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - 24) / minColumnWidth)));
+      host.dataset.wrappedColumns = String(wrapped);
+      host.style.setProperty("--usage-column-widths", wrapped
+        ? `repeat(${columnsPerRow}, minmax(0, 1fr))`
+        : columnWidths.map(columnWidth => `${columnWidth}px`).join(" "));
+      host.style.setProperty("--usage-popover-width", `${width}px`);
+    };
+    const measureFit = (width) => {
+      applyWidth(width);
+      const height = popover?.offsetHeight || 0;
+      return { width, height, scale: Math.min(1, viewportWidth / width, availableHeight / Math.max(1, height)) };
+    };
+    let fit = measureFit(Math.min(viewportWidth, naturalWidth));
+    if (!historyOpen && fit.scale < 0.75) {
+      // In short windows, an extra column can fit the content at a larger font size.
+      for (let count = 2; count <= columnCount; count++) {
+        const width = count * minColumnWidth + 24;
+        if (width <= viewportWidth || width >= naturalWidth || viewportWidth / width <= fit.scale) continue;
+        const candidate = measureFit(width);
+        if (candidate.scale > fit.scale) fit = candidate;
+      }
+      applyWidth(fit.width);
+    }
+    const { width: popoverWidth, height, scale } = fit;
+    // Keep the bar clickable on either side of the expanded panel.
+    const scaledHeight = height * scale;
+    const bottomEdge = scaledHeight <= above + 0.01 ? barTop - panelGap : barBottom + panelGap + scaledHeight;
+    host.style.setProperty("--usage-popover-scale", String(scale));
+    host.style.setProperty("--usage-popover-bottom", `${barBottom - bottomEdge}px`);
+    const desiredLeftExtension = resetForecastVisible ? -160 : 0;
+    const rightEdgeShift = window.innerWidth - 12 - placementX - popoverWidth * scale;
+    const popoverShift = Math.max(12 - placementX, historyOpen
+      ? Math.min(-16, rightEdgeShift)
+      : Math.min(desiredLeftExtension, rightEdgeShift) - 16);
+    host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
+    host.dataset.anchor = inlineInput ? "reserved-composer-row"
+      : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
+    host.dataset.compact = String(available < 210);
+    host.hidden = available < 104;
+    return {
+      ok: available >= 104,
+      reason: available >= 104 ? null : "insufficient-composer-width",
+      anchor: host.dataset.anchor,
+      availableWidth: available,
+      controlCount: controls.length,
+    };
+  };
+
+  registry.placement = Object.freeze({ box, findPlacement, configurePosition, clearPlacement });
+})();
