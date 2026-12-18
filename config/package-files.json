@@ -73,5 +73,9 @@
   "assets/usage-dashboard.js",
   "scripts/dashboard-stats.mjs",
   "docs/images/usage-dashboard.png",
-  "tests/dashboard.mjs"
+  "tests/dashboard.mjs",
+  "assets/usage-context.js",
+  "scripts/session-context.mjs",
+  "tests/session-context.mjs",
+  "tests/usage-tabs.mjs"
 ]

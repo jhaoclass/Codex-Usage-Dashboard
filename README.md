@@ -6,7 +6,7 @@
 
 **在 Windows 版 Codex Desktop 左侧菜单中增加「用量统计」，一个页面看清 Token 消耗、账号额度和项目活动。**
 
-基于 [Codex Usage Monitor for Windows v3.4.0](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/tree/v3.4.0) 二次开发，保留原有输入框旁的用量监视条，并新增内嵌仪表盘。使用 ChatGPT 订阅账户即可查看官方额度，无需额外 API Key。
+基于 [Codex Usage Monitor for Windows v3.4.0](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/tree/v3.4.0) 二次开发，将用量统计集中到内嵌仪表盘和会话标签页，原监视器设置从统计页进入。使用 ChatGPT 订阅账户即可查看官方额度，无需额外 API Key。本项目是非官方项目。
 
 ![用量统计仪表盘（演示数据）](docs/images/usage-dashboard.png)
 
@@ -23,9 +23,27 @@
 | 排行 | 项目、模型、工具调用 |
 | 会话明细 | 按项目或会话 ID 搜索，按 Token、时间、工具调用或轮次排序 |
 | 当前会话 | 累计 Token、上一轮消耗、执行耗时、输出速度 |
-| 原监视条 | 保留上游的指标选择、历史面板及可选额度恢复续跑功能 |
+| 会话上下文 | 会话标题旁的「对话 / 上下文」标签，逐请求/轮次时间线、输入缓存构成、工具与命令、上下文窗口和事件耗时 |
+| 监视器设置 | 在用量统计页打开原有指标设置及可选额度恢复续跑功能，输入框不再显示用量条 |
 
-## 安装
+<details>
+<summary>上游监视条与 API 配置</summary>
+
+原版监视条的演示界面如下。可在本会话查看当前会话累计 Token、上次回答消耗 Token、缓存命中率及自动压缩上下文次数，订阅面板提供近7天 Token 等指标。支持极简模式和倒计时可视化，默认 60 秒刷新。社区重置预测（Tibo / latestTiboActivity）由上游实现，供参考。
+
+![原监视条](docs/images/monitor-collapsed.png)
+![原展开面板](docs/images/monitor-expanded.png)
+![极简模式](docs/images/monitor-minimal.png)
+
+可选 API 账户配置支持账户余额、请求状态和累计 Token 基准，API Key 配置支持限额读取（依服务商能力而定）。
+
+![API Key 配置](docs/images/configure-api-key.png)
+
+详见[数据源说明](docs/data-sources.md)、[故障排查](docs/troubleshooting.md)及[安装与验证说明](AGENTS.md)。若安全软件阻止启动，请核对来源和拦截记录，切勿直接关闭杀毒软件。
+
+</details>
+
+## 1. 三步开始使用
 
 ### 系统要求
 
@@ -68,12 +86,15 @@ pwsh -NoProfile -File .\install.ps1
 ```powershell
 npm ci
 node tests/dashboard.mjs
+node tests/session-context.mjs
 pwsh -NoProfile -File .\tests\run-tests.ps1
 ```
 
 | 路径 | 职责 |
 |---|---|
 | `assets/usage-dashboard.js` | 左侧入口、日期筛选、图表和会话明细 |
+| `assets/usage-context.js` | 会话顶部入口、上下文窗口、逐请求时间线与详细统计 |
+| `scripts/session-context.mjs` | 指定会话日志的逐请求聚合、工具事件与耗时元数据 |
 | `scripts/dashboard-stats.mjs` | 本地日志聚合及统计缓存 |
 | `scripts/injector.mjs` | CDP 数据发布和页面加载 |
 | `assets/usage-inject.js` | 原监视器生命周期与仪表盘集成 |
